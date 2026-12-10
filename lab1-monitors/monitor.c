@@ -77,7 +77,7 @@ static void *supplier_main(void *arg)
 		fflush(stdout);
 		pthread_cond_broadcast(&m->cv);
 
-		while (m->consumed < m->produced && !m->stopping)
+		while (m->consumed < m->produced)
 			pthread_cond_wait(&m->cv, &m->mtx);
 		pthread_mutex_unlock(&m->mtx);
 		free(e);
@@ -131,13 +131,19 @@ int main(void)
 	before = cpu_seconds();
 	if (pthread_create(&consumer, NULL, consumer_main, &m) != 0) {
 		perror("pthread_create");
+		pthread_cond_destroy(&m.cv);
+		pthread_mutex_destroy(&m.mtx);
 		return EXIT_FAILURE;
 	}
 	if (pthread_create(&supplier, NULL, supplier_main, &m) != 0) {
 		perror("pthread_create");
+		pthread_mutex_lock(&m.mtx);
 		m.stopping = 1;
 		pthread_cond_broadcast(&m.cv);
+		pthread_mutex_unlock(&m.mtx);
 		pthread_join(consumer, NULL);
+		pthread_cond_destroy(&m.cv);
+		pthread_mutex_destroy(&m.mtx);
 		return EXIT_FAILURE;
 	}
 
