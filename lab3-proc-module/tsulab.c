@@ -10,9 +10,6 @@
 #include <linux/time.h>
 #include <linux/uaccess.h>
 
-#define TSULAB_NAME	"tsulab"
-#define TSULAB_VERSION	"2.0"
-
 static unsigned int session_year = 2027;
 static unsigned int session_month = 1;
 static unsigned int session_day = 11;
@@ -65,12 +62,12 @@ static ssize_t tsulab_read(struct file *file, char __user *ubuf,
 	format_duration(up, sizeof(up), uptime);
 
 	len = scnprintf(buf, sizeof(buf),
-		       "name:           %s %s\n"
+		       "name:           tsulab 2.0\n"
 		       "uptime:         %lld s (%s)\n"
 		       "memory:         free %llu MB of %llu MB\n"
 		       "session start:  %04u-%02u-%02u 00:00:00\n"
 		       "until session:  %lld s (%s)\n",
-		       TSULAB_NAME, TSULAB_VERSION, uptime, up,
+		       uptime, up,
 		       (unsigned long long)info.freeram * PAGE_SIZE >> 20,
 		       (unsigned long long)info.totalram * PAGE_SIZE >> 20,
 		       session_year, session_month, session_day, until, left);
@@ -84,9 +81,9 @@ static const struct proc_ops tsulab_proc_ops = {
 
 static int __init tsulab_init(void)
 {
-	tsulab_entry = proc_create(TSULAB_NAME, 0444, NULL, &tsulab_proc_ops);
+	tsulab_entry = proc_create("tsulab", 0444, NULL, &tsulab_proc_ops);
 	if (!tsulab_entry) {
-		pr_err("%s: cannot create /proc/%s\n", TSULAB_NAME, TSULAB_NAME);
+		pr_err("tsulab: cannot create /proc/tsulab\n");
 		return -ENOMEM;
 	}
 
@@ -107,4 +104,4 @@ module_exit(tsulab_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Asmanov L. P., group 932404");
 MODULE_DESCRIPTION("TSU OS lab: /proc/tsulab with system parameters and time until session");
-MODULE_VERSION(TSULAB_VERSION);
+MODULE_VERSION("2.0");

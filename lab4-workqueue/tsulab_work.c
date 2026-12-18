@@ -13,11 +13,6 @@
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
 
-#define TSULAB_NAME		"tsulab"
-#define TSULAB_MAX_WORKS	64
-#define TSULAB_CMD_MAX		64
-#define TSULAB_MIN_STAGE_MS	1000
-
 struct tsulab_work {
 	struct work_struct work;
 	struct list_head node;
@@ -39,7 +34,7 @@ static unsigned int tsulab_completed_total;
 static unsigned int tsulab_cancelled_total;
 static bool tsulab_cancelling;
 
-static unsigned int stage_ms = TSULAB_MIN_STAGE_MS;
+static unsigned int stage_ms = 1000;
 module_param(stage_ms, uint, 0444);
 MODULE_PARM_DESC(stage_ms,
 		 "duration of one stage in ms, at least 1000 (default 1000)");
@@ -51,7 +46,7 @@ MODULE_PARM_DESC(max_active, "max works executed in parallel (default 2)");
 static void tsulab_run_stage(struct tsulab_work *item, unsigned int stage,
 			     unsigned int stages)
 {
-	pr_info("%s: work %u: stage %u/%u\n", TSULAB_NAME, item->id,
+	pr_info("tsulab: work %u: stage %u/%u\n", item->id,
 		stage + 1, stages);
 
 	msleep(stage_ms);
@@ -66,8 +61,8 @@ static void tsulab_work_handler(struct work_struct *work)
 	unsigned int stage;
 	bool cancelled;
 
-	pr_info("%s: work %u started (%u stages, %u ms each)\n",
-		TSULAB_NAME, id, stages, stage_ms);
+	pr_info("tsulab: work %u started (%u stages, %u ms each)\n",
+		id, stages, stage_ms);
 
 	for (stage = 0; stage < stages; stage++) {
 		bool stop;
@@ -96,7 +91,7 @@ static void tsulab_work_handler(struct work_struct *work)
 		tsulab_completed_total++;
 	mutex_unlock(&tsulab_lock);
 
-	pr_info("%s: work %u finished (%u/%u stages%s)\n", TSULAB_NAME,
+	pr_info("tsulab: work %u finished (%u/%u stages%s)\n",
 		id, completed, stages, cancelled ? ", cancelled" : "");
 
 	kfree(item);
@@ -121,7 +116,7 @@ static int tsulab_queue_one(unsigned int stages)
 		kfree(item);
 		return -EBUSY;
 	}
-	if (tsulab_active >= TSULAB_MAX_WORKS) {
+	if (tsulab_active >= 64) {
 		mutex_unlock(&tsulab_lock);
 		kfree(item);
 		return -ENOSPC;
@@ -154,7 +149,7 @@ static int tsulab_start(unsigned int n)
 	unsigned int i;
 	int ret;
 
-	if (n == 0 || n > TSULAB_MAX_WORKS)
+	if (n == 0 || n > 64)
 		return -EINVAL;
 
 	for (i = 0; i < n; i++) {
@@ -187,11 +182,11 @@ static void tsulab_dump(void)
 	struct tsulab_work *item;
 
 	mutex_lock(&tsulab_lock);
-	pr_info("%s: queued=%u active=%u completed=%u cancelled=%u\n",
-		TSULAB_NAME, tsulab_queued_total, tsulab_active,
+	pr_info("tsulab: queued=%u active=%u completed=%u cancelled=%u\n",
+		tsulab_queued_total, tsulab_active,
 		tsulab_completed_total, tsulab_cancelled_total);
 	list_for_each_entry(item, &tsulab_works, node)
-		pr_info("%s: work %u: %u/%u stages%s\n", TSULAB_NAME,
+		pr_info("tsulab: work %u: %u/%u stages%s\n",
 			item->id, item->completed, item->stages,
 			item->cancelled ? " (cancelling)" : "");
 	mutex_unlock(&tsulab_lock);
@@ -211,11 +206,11 @@ static ssize_t tsulab_read(struct file *file, char __user *ubuf,
 
 	mutex_lock(&tsulab_lock);
 	len += scnprintf(buf + len, PAGE_SIZE - len,
-			 "workqueue: %s\n"
+			 "workqueue: tsulab\n"
 			 "stage: %u ms, max_active: %u\n"
 			 "queued: %u, active: %u, completed: %u, cancelled: %u\n"
 			 "works:\n",
-			 TSULAB_NAME, stage_ms, max_active,
+			 stage_ms, max_active,
 			 tsulab_queued_total, tsulab_active,
 			 tsulab_completed_total, tsulab_cancelled_total);
 	list_for_each_entry(item, &tsulab_works, node) {
@@ -239,7 +234,7 @@ static ssize_t tsulab_read(struct file *file, char __user *ubuf,
 static ssize_t tsulab_write(struct file *file, const char __user *ubuf,
 			    size_t count, loff_t *ppos)
 {
-	char buf[TSULAB_CMD_MAX];
+	char buf[64];
 	char *cmd;
 	int ret;
 
@@ -281,23 +276,22 @@ static int __init tsulab_init(void)
 	unsigned int works;
 	int ret;
 
-	if (stage_ms < TSULAB_MIN_STAGE_MS) {
-		pr_warn("%s: stage_ms=%u < %u, using %u ms\n", TSULAB_NAME,
-			stage_ms, TSULAB_MIN_STAGE_MS, TSULAB_MIN_STAGE_MS);
-		stage_ms = TSULAB_MIN_STAGE_MS;
+	if (stage_ms < 1000) {
+		pr_warn("tsulab: stage_ms=%u < 1000, using 1000 ms\n", stage_ms);
+		stage_ms = 1000;
 	}
 	if (!max_active)
 		max_active = 1;
 
-	tsulab_wq = alloc_workqueue("%s", WQ_UNBOUND, max_active, TSULAB_NAME);
+	tsulab_wq = alloc_workqueue("tsulab", WQ_UNBOUND, max_active);
 	if (!tsulab_wq) {
-		pr_err("%s: cannot allocate workqueue\n", TSULAB_NAME);
+		pr_err("tsulab: cannot allocate workqueue\n");
 		return -ENOMEM;
 	}
 
-	tsulab_entry = proc_create(TSULAB_NAME, 0644, NULL, &tsulab_proc_ops);
+	tsulab_entry = proc_create("tsulab", 0644, NULL, &tsulab_proc_ops);
 	if (!tsulab_entry) {
-		pr_err("%s: cannot create /proc/%s\n", TSULAB_NAME, TSULAB_NAME);
+		pr_err("tsulab: cannot create /proc/tsulab\n");
 		destroy_workqueue(tsulab_wq);
 		return -ENOMEM;
 	}
@@ -305,15 +299,14 @@ static int __init tsulab_init(void)
 	works = get_random_u32_below(3) + 3;
 	ret = tsulab_start(works);
 	if (ret) {
-		pr_err("%s: cannot queue initial works: %d\n", TSULAB_NAME, ret);
+		pr_err("tsulab: cannot queue initial works: %d\n", ret);
 		proc_remove(tsulab_entry);
 		tsulab_entry = NULL;
 		destroy_workqueue(tsulab_wq);
 		return ret;
 	}
 
-	pr_info("%s: loaded, /proc/%s created, %u works queued\n", TSULAB_NAME,
-		TSULAB_NAME, works);
+	pr_info("tsulab: loaded, /proc/tsulab created, %u works queued\n", works);
 	return 0;
 }
 
@@ -345,8 +338,8 @@ static void __exit tsulab_exit(void)
 	}
 	mutex_unlock(&tsulab_lock);
 
-	pr_info("%s: unloaded: all works done, completed=%u cancelled=%u remaining=%u\n",
-		TSULAB_NAME, tsulab_completed_total, tsulab_cancelled_total,
+	pr_info("tsulab: unloaded: all works done, completed=%u cancelled=%u remaining=%u\n",
+		tsulab_completed_total, tsulab_cancelled_total,
 		remaining);
 }
 

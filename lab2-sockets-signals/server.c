@@ -1,5 +1,3 @@
-#define _POSIX_C_SOURCE 200809L
-
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -10,254 +8,173 @@
 #include <string.h>
 #include <sys/select.h>
 #include <sys/socket.h>
-#include <sys/types.h>
 #include <unistd.h>
 
-#define BACKLOG 16
-#define BUFFER_SIZE 4096
+static volatile sig_atomic_t got_sighup;
+static volatile sig_atomic_t stop;
+static int sigpipe[2] = { -1, -1 };
 
-static volatile sig_atomic_t was_sighup;
-static volatile sig_atomic_t stopping;
-static int signal_pipe[2] = { -1, -1 };
-
-static void signal_handler(int signo)
+static void on_signal(int sig)
 {
-	int saved_errno = errno;
-	unsigned char byte = (unsigned char)signo;
-	ssize_t written;
+	int saved = errno;
+	unsigned char c = (unsigned char)sig;
 
-	if (signo == SIGHUP)
-		was_sighup = 1;
+	if (sig == SIGHUP)
+		got_sighup = 1;
 	else
-		stopping = 1;
-
-	if (signal_pipe[1] != -1) {
-		written = write(signal_pipe[1], &byte, 1);
-		(void)written;
-	}
-	errno = saved_errno;
-}
-
-static int parse_port(const char *s, int *port)
-{
-	char *end;
-	long v;
-
-	errno = 0;
-	v = strtol(s, &end, 10);
-	if (errno != 0 || *s == '\0' || *end != '\0' || v < 0 || v > 65535)
-		return -1;
-	*port = (int)v;
-	return 0;
-}
-
-static int make_server_socket(int port, int *actual_port)
-{
-	struct sockaddr_in address;
-	socklen_t length = sizeof(address);
-	int server_fd;
-	int one = 1;
-
-	server_fd = socket(AF_INET, SOCK_STREAM, 0);
-	if (server_fd == -1) {
-		perror("socket");
-		return -1;
-	}
-	if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == -1) {
-		perror("setsockopt(SO_REUSEADDR)");
-		close(server_fd);
-		return -1;
-	}
-
-	memset(&address, 0, sizeof(address));
-	address.sin_family = AF_INET;
-	address.sin_addr.s_addr = htonl(INADDR_ANY);
-	address.sin_port = htons((unsigned short)port);
-
-	if (bind(server_fd, (struct sockaddr *)&address, sizeof(address)) == -1) {
-		perror("bind");
-		close(server_fd);
-		return -1;
-	}
-	if (listen(server_fd, BACKLOG) == -1) {
-		perror("listen");
-		close(server_fd);
-		return -1;
-	}
-	if (getsockname(server_fd, (struct sockaddr *)&address, &length) == -1) {
-		perror("getsockname");
-		close(server_fd);
-		return -1;
-	}
-	*actual_port = ntohs(address.sin_port);
-	return server_fd;
-}
-
-static void peer_name(int fd, char *buf, size_t size)
-{
-	struct sockaddr_in peer;
-	socklen_t length = sizeof(peer);
-	char ip[INET_ADDRSTRLEN] = "?";
-
-	if (getpeername(fd, (struct sockaddr *)&peer, &length) == 0)
-		inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
-	snprintf(buf, size, "%s:%u", ip, ntohs(peer.sin_port));
-}
-
-static void drain_signal_pipe(void)
-{
-	unsigned char buf[64];
-
-	while (read(signal_pipe[0], buf, sizeof(buf)) > 0)
-		;
+		stop = 1;
+	if (sigpipe[1] != -1)
+		write(sigpipe[1], &c, 1);
+	errno = saved;
 }
 
 int main(int argc, char **argv)
 {
-	struct sigaction action;
-	sigset_t blocked_mask, original_mask;
+	struct sockaddr_in addr;
+	socklen_t alen = sizeof(addr);
+	struct sigaction sa;
+	sigset_t block, oldmask;
+	fd_set rfds;
 	int port = 12345;
-	int actual_port = 0;
-	int server_fd;
-	int client_fd = -1;
-	unsigned long long total_bytes = 0;
-	unsigned long connections = 0;
-
-	if (argc > 2) {
-		fprintf(stderr, "использование: %s [ПОРТ]\n", argv[0]);
-		return EXIT_FAILURE;
-	}
-	if (argc == 2 && parse_port(argv[1], &port) == -1) {
-		fprintf(stderr, "некорректный порт: %s\n", argv[1]);
-		return EXIT_FAILURE;
-	}
+	int sfd, cfd = -1, maxfd, r, one = 1;
+	int conns = 0;
+	unsigned long long total = 0;
+	char buf[4096];
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 
-	if (pipe(signal_pipe) == -1) {
+	if (argc > 2) {
+		fprintf(stderr, "использование: %s [ПОРТ]\n", argv[0]);
+		return 1;
+	}
+	if (argc == 2)
+		port = atoi(argv[1]);
+	if (port < 0 || port > 65535) {
+		fprintf(stderr, "некорректный порт: %s\n", argv[1]);
+		return 1;
+	}
+
+	sfd = socket(AF_INET, SOCK_STREAM, 0);
+	if (sfd < 0) {
+		perror("socket");
+		return 1;
+	}
+	setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_ANY);
+	addr.sin_port = htons((unsigned short)port);
+	if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		perror("bind");
+		return 1;
+	}
+	if (listen(sfd, 16) < 0) {
+		perror("listen");
+		return 1;
+	}
+	getsockname(sfd, (struct sockaddr *)&addr, &alen);
+	printf("прослушивание: 0.0.0.0:%d\n", ntohs(addr.sin_port));
+
+	if (pipe(sigpipe) < 0) {
 		perror("pipe");
-		return EXIT_FAILURE;
+		return 1;
 	}
+	fcntl(sigpipe[0], F_SETFL, O_NONBLOCK);
+	fcntl(sigpipe[1], F_SETFL, O_NONBLOCK);
 
-	fcntl(signal_pipe[0], F_SETFL, O_NONBLOCK);
-	fcntl(signal_pipe[1], F_SETFL, O_NONBLOCK);
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = on_signal;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGHUP, &sa, NULL);
+	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGTERM, &sa, NULL);
 
-	server_fd = make_server_socket(port, &actual_port);
-	if (server_fd == -1) {
-		close(signal_pipe[0]);
-		close(signal_pipe[1]);
-		return EXIT_FAILURE;
-	}
-	printf("прослушивание: 0.0.0.0:%d\n", actual_port);
+	sigemptyset(&block);
+	sigaddset(&block, SIGHUP);
+	sigaddset(&block, SIGINT);
+	sigaddset(&block, SIGTERM);
+	sigprocmask(SIG_BLOCK, &block, &oldmask);
 
-	memset(&action, 0, sizeof(action));
-	action.sa_handler = signal_handler;
-	sigemptyset(&action.sa_mask);
-	action.sa_flags = 0;
-	if (sigaction(SIGHUP, &action, NULL) == -1 ||
-	    sigaction(SIGINT, &action, NULL) == -1 ||
-	    sigaction(SIGTERM, &action, NULL) == -1) {
-		perror("sigaction");
-		close(server_fd);
-		close(signal_pipe[0]);
-		close(signal_pipe[1]);
-		return EXIT_FAILURE;
-	}
+	while (!stop) {
+		int wait_cfd = cfd;
 
-	sigemptyset(&blocked_mask);
-	sigaddset(&blocked_mask, SIGHUP);
-	sigaddset(&blocked_mask, SIGINT);
-	sigaddset(&blocked_mask, SIGTERM);
-	if (sigprocmask(SIG_BLOCK, &blocked_mask, &original_mask) == -1) {
-		perror("sigprocmask");
-		close(server_fd);
-		close(signal_pipe[0]);
-		close(signal_pipe[1]);
-		return EXIT_FAILURE;
-	}
-
-	while (!stopping) {
-		fd_set read_fds;
-		int max_fd = signal_pipe[0];
-		int ready;
-
-		FD_ZERO(&read_fds);
-		FD_SET(server_fd, &read_fds);
-		FD_SET(signal_pipe[0], &read_fds);
-		if (server_fd > max_fd)
-			max_fd = server_fd;
-		if (client_fd != -1) {
-			FD_SET(client_fd, &read_fds);
-			if (client_fd > max_fd)
-				max_fd = client_fd;
+		FD_ZERO(&rfds);
+		FD_SET(sfd, &rfds);
+		FD_SET(sigpipe[0], &rfds);
+		maxfd = sfd > sigpipe[0] ? sfd : sigpipe[0];
+		if (wait_cfd != -1) {
+			FD_SET(wait_cfd, &rfds);
+			if (wait_cfd > maxfd)
+				maxfd = wait_cfd;
 		}
 
-		ready = pselect(max_fd + 1, &read_fds, NULL, NULL, NULL, &original_mask);
-		if (ready == -1) {
-			if (errno == EINTR)
-				continue;
-			perror("pselect");
-			break;
+		r = pselect(maxfd + 1, &rfds, NULL, NULL, NULL, &oldmask);
+		if (r < 0) {
+			if (errno != EINTR) {
+				perror("pselect");
+				break;
+			}
+			continue;
 		}
 
-		if (FD_ISSET(signal_pipe[0], &read_fds)) {
-			drain_signal_pipe();
-			if (was_sighup) {
+		if (FD_ISSET(sigpipe[0], &rfds)) {
+			unsigned char tmp[64];
+			while (read(sigpipe[0], tmp, sizeof(tmp)) > 0)
+				;
+			if (got_sighup) {
 				printf("получен SIGHUP: сервер продолжает работу\n");
-				was_sighup = 0;
+				got_sighup = 0;
 			}
 		}
 
-		if (FD_ISSET(server_fd, &read_fds)) {
-			char peer[64];
-			int new_fd = accept(server_fd, NULL, NULL);
+		if (FD_ISSET(sfd, &rfds)) {
+			struct sockaddr_in peer;
+			socklen_t plen = sizeof(peer);
+			char ip[INET_ADDRSTRLEN] = "?";
+			int nfd = accept(sfd, (struct sockaddr *)&peer, &plen);
 
-			if (new_fd == -1) {
+			if (nfd < 0) {
 				if (errno != EINTR)
 					perror("accept");
 			} else {
-				connections++;
-				peer_name(new_fd, peer, sizeof(peer));
-				if (client_fd == -1) {
-					client_fd = new_fd;
-					printf("новое подключение %s: оставлено открытым (fd=%d)\n",
-					       peer, client_fd);
+				conns++;
+				inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
+				if (cfd == -1) {
+					cfd = nfd;
+					printf("новое подключение %s: оставлено открытым (fd=%d)\n", ip, cfd);
 				} else {
-					printf("новое подключение %s: отклонено, уже открыт fd=%d\n",
-					       peer, client_fd);
-					close(new_fd);
+					printf("новое подключение %s: отклонено, уже открыт fd=%d\n", ip, cfd);
+					close(nfd);
 				}
 			}
 		}
 
-		if (client_fd != -1 && FD_ISSET(client_fd, &read_fds)) {
-			char buffer[BUFFER_SIZE];
-			ssize_t received = recv(client_fd, buffer, sizeof(buffer), 0);
+		if (wait_cfd != -1 && FD_ISSET(wait_cfd, &rfds)) {
+			ssize_t n = recv(wait_cfd, buf, sizeof(buf), 0);
 
-			if (received > 0) {
-				total_bytes += (unsigned long long)received;
-				printf("получено %zd байт (всего %llu)\n", received,
-				       total_bytes);
-			} else if (received == 0) {
-				printf("соединение fd=%d закрыто клиентом\n", client_fd);
-				close(client_fd);
-				client_fd = -1;
+			if (n > 0) {
+				total += n;
+				printf("получено %zd байт (всего %llu)\n", n, total);
+			} else if (n == 0) {
+				printf("соединение fd=%d закрыто клиентом\n", wait_cfd);
+				close(wait_cfd);
+				cfd = -1;
 			} else if (errno != EINTR) {
 				perror("recv");
-				close(client_fd);
-				client_fd = -1;
+				close(wait_cfd);
+				cfd = -1;
 			}
 		}
 	}
 
-	if (client_fd != -1)
-		close(client_fd);
-	close(server_fd);
-	close(signal_pipe[0]);
-	close(signal_pipe[1]);
-	sigprocmask(SIG_SETMASK, &original_mask, NULL);
+	if (cfd != -1)
+		close(cfd);
+	close(sfd);
+	close(sigpipe[0]);
+	close(sigpipe[1]);
+	sigprocmask(SIG_SETMASK, &oldmask, NULL);
 
-	printf("завершение: подключений принято %lu, байт получено %llu\n", connections,
-	       total_bytes);
-	return EXIT_SUCCESS;
+	printf("завершение: подключений принято %d, байт получено %llu\n", conns, total);
+	return 0;
 }

@@ -1,5 +1,3 @@
-#define _POSIX_C_SOURCE 200809L
-
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -9,9 +7,6 @@
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
-
-#define EVENTS 5
-#define DELAY_S 1
 
 typedef struct event {
 	unsigned id;
@@ -48,8 +43,8 @@ static void *supplier_main(void *arg)
 {
 	monitor_t *m = arg;
 
-	for (unsigned i = 1; i <= EVENTS; i++) {
-		struct timespec delay = { DELAY_S, 0 };
+	for (unsigned i = 1; i <= 5; i++) {
+		struct timespec delay = { 1, 0 };
 		event_t *e;
 		int data[4] = { (int)i, (int)i * 2, (int)i * 3, (int)i * 4 };
 
@@ -148,7 +143,7 @@ int main(void)
 	}
 
 	pthread_mutex_lock(&m.mtx);
-	while (m.consumed < EVENTS && !m.stopping)
+	while (m.consumed < 5 && !m.stopping)
 		pthread_cond_wait(&m.cv, &m.mtx);
 	m.stopping = 1;
 	pthread_cond_broadcast(&m.cv);
@@ -160,9 +155,9 @@ int main(void)
 
 	printf("итог: отправлено %u, обработано %u\n", m.produced, m.consumed);
 	printf("CPU процесса за %.0f с ожидания: %.6f с\n",
-	       (double)EVENTS * DELAY_S, after - before);
+	       5.0, after - before);
 
 	pthread_cond_destroy(&m.cv);
 	pthread_mutex_destroy(&m.mtx);
-	return (m.produced == EVENTS && m.consumed == EVENTS) ? EXIT_SUCCESS : EXIT_FAILURE;
+	return (m.produced == 5 && m.consumed == 5) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
