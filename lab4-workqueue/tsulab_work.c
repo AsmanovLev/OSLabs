@@ -1,7 +1,6 @@
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
-#include <linux/kstrtox.h>
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -160,37 +159,6 @@ static int tsulab_start(unsigned int n)
 	return 0;
 }
 
-static void tsulab_cancel(void)
-{
-	struct tsulab_work *item;
-
-	mutex_lock(&tsulab_lock);
-	tsulab_cancelling = true;
-	list_for_each_entry(item, &tsulab_works, node)
-		item->cancelled = true;
-	mutex_unlock(&tsulab_lock);
-
-	flush_workqueue(tsulab_wq);
-
-	mutex_lock(&tsulab_lock);
-	tsulab_cancelling = false;
-	mutex_unlock(&tsulab_lock);
-}
-
-static void tsulab_dump(void)
-{
-	struct tsulab_work *item;
-
-	mutex_lock(&tsulab_lock);
-	pr_info("tsulab: queued=%u active=%u completed=%u cancelled=%u\n",
-		tsulab_queued_total, tsulab_active,
-		tsulab_completed_total, tsulab_cancelled_total);
-	list_for_each_entry(item, &tsulab_works, node)
-		pr_info("tsulab: work %u: %u/%u stages%s\n",
-			item->id, item->completed, item->stages,
-			item->cancelled ? " (cancelling)" : "");
-	mutex_unlock(&tsulab_lock);
-}
 
 static ssize_t tsulab_read(struct file *file, char __user *ubuf,
 			   size_t count, loff_t *ppos)
@@ -231,44 +199,9 @@ static ssize_t tsulab_read(struct file *file, char __user *ubuf,
 	return ret;
 }
 
-static ssize_t tsulab_write(struct file *file, const char __user *ubuf,
-			    size_t count, loff_t *ppos)
-{
-	char buf[64];
-	char *cmd;
-	int ret;
-
-	if (count == 0)
-		return 0;
-	if (count >= sizeof(buf))
-		return -EINVAL;
-	if (copy_from_user(buf, ubuf, count))
-		return -EFAULT;
-	buf[count] = '\0';
-	cmd = strim(buf);
-
-	if (!strcmp(cmd, "cancel")) {
-		tsulab_cancel();
-	} else if (!strcmp(cmd, "list")) {
-		tsulab_dump();
-	} else if (!strncmp(cmd, "start", 5)) {
-		unsigned int n;
-
-		if (kstrtouint(strim(cmd + 5), 0, &n))
-			return -EINVAL;
-		ret = tsulab_start(n);
-		if (ret)
-			return ret;
-	} else {
-		return -EINVAL;
-	}
-
-	return count;
-}
 
 static const struct proc_ops tsulab_proc_ops = {
 	.proc_read = tsulab_read,
-	.proc_write = tsulab_write,
 };
 
 static int __init tsulab_init(void)
@@ -289,7 +222,7 @@ static int __init tsulab_init(void)
 		return -ENOMEM;
 	}
 
-	tsulab_entry = proc_create("tsulab", 0644, NULL, &tsulab_proc_ops);
+	tsulab_entry = proc_create("tsulab", 0444, NULL, &tsulab_proc_ops);
 	if (!tsulab_entry) {
 		pr_err("tsulab: cannot create /proc/tsulab\n");
 		destroy_workqueue(tsulab_wq);
