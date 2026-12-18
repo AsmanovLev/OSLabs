@@ -1,5 +1,5 @@
 monitor: monitor.c
-	cc -O2 -std=c11 -Wall -Wextra -pthread -o monitor monitor.c
+	gcc -Wall -o monitor monitor.c -pthread
 
 clean:
 	rm -f monitor
