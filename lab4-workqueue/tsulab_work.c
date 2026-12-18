@@ -105,7 +105,6 @@ static void tsulab_work_handler(struct work_struct *work)
 static int tsulab_queue_one(unsigned int stages)
 {
 	struct tsulab_work *item;
-	bool queued = false;
 
 	item = kmalloc(sizeof(*item), GFP_KERNEL);
 	if (!item)
@@ -133,18 +132,15 @@ static int tsulab_queue_one(unsigned int stages)
 	tsulab_active++;
 	tsulab_queued_total++;
 
-	queued = queue_work(tsulab_wq, &item->work);
-	if (!queued) {
+	if (!queue_work(tsulab_wq, &item->work)) {
 		list_del(&item->node);
 		tsulab_active--;
 		tsulab_queued_total--;
-	}
-	mutex_unlock(&tsulab_lock);
-
-	if (!queued) {
+		mutex_unlock(&tsulab_lock);
 		kfree(item);
 		return -EIO;
 	}
+	mutex_unlock(&tsulab_lock);
 	return 0;
 }
 
