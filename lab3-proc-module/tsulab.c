@@ -1,14 +1,11 @@
 #include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
-#include <linux/kstrtox.h>
 #include <linux/ktime.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/proc_fs.h>
-#include <linux/string.h>
 #include <linux/time.h>
-#include <linux/uaccess.h>
 
 static unsigned int session_year = 2027;
 static unsigned int session_month = 1;
@@ -24,24 +21,11 @@ static struct proc_dir_entry *tsulab_entry;
 
 static void format_duration(char *buf, size_t size, long long seconds)
 {
-	long long days, hours, minutes, rest;
+	long long s = seconds < 0 ? -seconds : seconds;
 
-	if (seconds < 0) {
-		seconds = -seconds;
-		days = seconds / 86400;
-		hours = seconds % 86400 / 3600;
-		minutes = seconds % 3600 / 60;
-		rest = seconds % 60;
-		scnprintf(buf, size, "%lld d %02lld:%02lld:%02lld ago",
-			  days, hours, minutes, rest);
-		return;
-	}
-	days = seconds / 86400;
-	hours = seconds % 86400 / 3600;
-	minutes = seconds % 3600 / 60;
-	rest = seconds % 60;
-	scnprintf(buf, size, "%lld d %02lld:%02lld:%02lld", days, hours,
-		  minutes, rest);
+	scnprintf(buf, size, "%lld d %02lld:%02lld:%02lld%s",
+		  s / 86400, s % 86400 / 3600, s % 3600 / 60, s % 60,
+		  seconds < 0 ? " ago" : "");
 }
 
 static ssize_t tsulab_read(struct file *file, char __user *ubuf,
@@ -50,7 +34,7 @@ static ssize_t tsulab_read(struct file *file, char __user *ubuf,
 	struct sysinfo info;
 	time64_t now = ktime_get_real_seconds();
 	time64_t start = mktime64(session_year, session_month, session_day,
-				 0, 0, 0);
+				  0, 0, 0) - 7 * 3600;
 	long long until = (long long)(start - now);
 	long long uptime = (long long)ktime_get_seconds();
 	char left[64], up[64];

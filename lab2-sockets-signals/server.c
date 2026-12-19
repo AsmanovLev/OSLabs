@@ -12,20 +12,13 @@
 
 static volatile sig_atomic_t got_sighup;
 static volatile sig_atomic_t stop;
-static int sigpipe[2] = { -1, -1 };
 
 static void on_signal(int sig)
 {
-	int saved = errno;
-	unsigned char c = (unsigned char)sig;
-
 	if (sig == SIGHUP)
 		got_sighup = 1;
 	else
 		stop = 1;
-	if (sigpipe[1] != -1)
-		write(sigpipe[1], &c, 1);
-	errno = saved;
 }
 
 int main(int argc, char **argv)
@@ -60,6 +53,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	fcntl(sfd, F_SETFL, O_NONBLOCK);
 
 	memset(&addr, 0, sizeof(addr));
 	addr.sin_family = AF_INET;
@@ -75,13 +69,6 @@ int main(int argc, char **argv)
 	}
 	getsockname(sfd, (struct sockaddr *)&addr, &alen);
 	printf("прослушивание: 0.0.0.0:%d\n", ntohs(addr.sin_port));
-
-	if (pipe(sigpipe) < 0) {
-		perror("pipe");
-		return 1;
-	}
-	fcntl(sigpipe[0], F_SETFL, O_NONBLOCK);
-	fcntl(sigpipe[1], F_SETFL, O_NONBLOCK);
 
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = on_signal;
@@ -99,10 +86,14 @@ int main(int argc, char **argv)
 	while (!stop) {
 		int wait_cfd = cfd;
 
+		if (got_sighup) {
+			printf("получен SIGHUP: сервер продолжает работу\n");
+			got_sighup = 0;
+		}
+
 		FD_ZERO(&rfds);
 		FD_SET(sfd, &rfds);
-		FD_SET(sigpipe[0], &rfds);
-		maxfd = sfd > sigpipe[0] ? sfd : sigpipe[0];
+		maxfd = sfd;
 		if (wait_cfd != -1) {
 			FD_SET(wait_cfd, &rfds);
 			if (wait_cfd > maxfd)
@@ -118,16 +109,6 @@ int main(int argc, char **argv)
 			continue;
 		}
 
-		if (FD_ISSET(sigpipe[0], &rfds)) {
-			unsigned char tmp[64];
-			while (read(sigpipe[0], tmp, sizeof(tmp)) > 0)
-				;
-			if (got_sighup) {
-				printf("получен SIGHUP: сервер продолжает работу\n");
-				got_sighup = 0;
-			}
-		}
-
 		if (FD_ISSET(sfd, &rfds)) {
 			struct sockaddr_in peer;
 			socklen_t plen = sizeof(peer);
@@ -135,12 +116,13 @@ int main(int argc, char **argv)
 			int nfd = accept(sfd, (struct sockaddr *)&peer, &plen);
 
 			if (nfd < 0) {
-				if (errno != EINTR)
+				if (errno != EINTR && errno != EAGAIN)
 					perror("accept");
 			} else {
 				conns++;
 				inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
 				if (cfd == -1) {
+					fcntl(nfd, F_SETFL, O_NONBLOCK);
 					cfd = nfd;
 					printf("новое подключение %s: оставлено открытым (fd=%d)\n", ip, cfd);
 				} else {
@@ -160,7 +142,7 @@ int main(int argc, char **argv)
 				printf("соединение fd=%d закрыто клиентом\n", wait_cfd);
 				close(wait_cfd);
 				cfd = -1;
-			} else if (errno != EINTR) {
+			} else if (errno != EINTR && errno != EAGAIN) {
 				perror("recv");
 				close(wait_cfd);
 				cfd = -1;
@@ -171,8 +153,6 @@ int main(int argc, char **argv)
 	if (cfd != -1)
 		close(cfd);
 	close(sfd);
-	close(sigpipe[0]);
-	close(sigpipe[1]);
 	sigprocmask(SIG_SETMASK, &oldmask, NULL);
 
 	printf("завершение: подключений принято %d, байт получено %llu\n", conns, total);

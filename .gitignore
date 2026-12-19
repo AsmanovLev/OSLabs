@@ -14,3 +14,4 @@ dist/
 .cache/
 lab1-monitors/monitor
 lab2-sockets-signals/server
+tasks/
